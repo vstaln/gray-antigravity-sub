@@ -15,7 +15,7 @@
 //! `AGY_SUB_MODELS_TIMEOUT_SECS` (default 10) the child budget.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,12 +32,14 @@ pub struct DiscoveredModel {
 /// every turn, and `refreshing` dedupes background fetches.
 #[derive(Default)]
 struct Cache {
+    home: Option<PathBuf>,
     fetched: Option<(Instant, Vec<DiscoveredModel>)>,
     attempted: Option<Instant>,
     refreshing: bool,
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    home: None,
     fetched: None,
     attempted: None,
     refreshing: false,
@@ -76,21 +78,34 @@ fn timeout() -> Duration {
 /// still answers live; warm callers never block — stale data is served
 /// while a refresh runs.
 pub fn live() -> Option<Vec<DiscoveredModel>> {
+    live_with(false)
+}
+
+pub fn live_fresh() -> Option<Vec<DiscoveredModel>> {
+    live_with(true)
+}
+
+fn live_with(prefer_fresh: bool) -> Option<Vec<DiscoveredModel>> {
     if let Some(models) = file_override() {
         return Some(models);
     }
-    // Joining an in-flight fetch waits at most its child timeout.
+    let home = crate::accounts::probe_home();
     let wait_deadline = Instant::now() + timeout() + Duration::from_secs(2);
     loop {
         let mut c = lock();
+        if c.home != home {
+            c.home = home.clone();
+            c.fetched = None;
+            c.attempted = None;
+            c.refreshing = false;
+        }
         let stale = match &c.fetched {
             Some((at, models)) if at.elapsed() < ttl() => return Some(models.clone()),
             Some((_, models)) => Some(models.clone()),
             None => None,
         };
-        if let Some(models) = stale {
-            // Stale: serve last-good now, refresh in the background.
-            kick_refresh(&mut c);
+        if !prefer_fresh && let Some(models) = stale {
+            kick_refresh(&mut c, home);
             return Some(models);
         }
         if c.refreshing {
@@ -99,42 +114,42 @@ pub fn live() -> Option<Vec<DiscoveredModel>> {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            // The fetch thread died with the flag set (panic): take over.
             c.refreshing = false;
         }
         if c.attempted.is_some_and(|t| t.elapsed() < RETRY) {
-            return None;
+            return stale;
         }
         c.attempted = Some(Instant::now());
         c.refreshing = true;
         drop(c);
-        let got = fetch(timeout());
+        let got = fetch_in(home.as_deref(), timeout());
         let mut c = lock();
-        c.refreshing = false;
-        return match got {
-            Some(models) => {
+        if c.home == home {
+            c.refreshing = false;
+            if let Some(models) = &got {
                 c.fetched = Some((Instant::now(), models.clone()));
-                Some(models)
             }
-            None => None,
-        };
+        }
+        return got.or(stale);
     }
 }
 
 /// Refresh the stale cache without making the caller wait. Rate-limited
 /// like the cold path; a failure just keeps the stale rows.
-fn kick_refresh(c: &mut Cache) {
+fn kick_refresh(c: &mut Cache, home: Option<PathBuf>) {
     if c.refreshing || c.attempted.is_some_and(|t| t.elapsed() < RETRY) {
         return;
     }
     c.refreshing = true;
     c.attempted = Some(Instant::now());
-    std::thread::spawn(|| {
-        let got = fetch(timeout());
+    std::thread::spawn(move || {
+        let got = fetch_in(home.as_deref(), timeout());
         let mut c = lock();
-        c.refreshing = false;
-        if let Some(models) = got {
-            c.fetched = Some((Instant::now(), models));
+        if c.home == home {
+            c.refreshing = false;
+            if let Some(models) = got {
+                c.fetched = Some((Instant::now(), models));
+            }
         }
     });
 }
@@ -157,10 +172,25 @@ fn file_override() -> Option<Vec<DiscoveredModel>> {
 /// unauthenticated but may be account-scoped, and a signed-in user must
 /// see their own routes. The browser is neutralized anyway so a CLI that
 /// ever decided to authenticate could not pop a window mid-fetch.
-fn fetch(timeout: Duration) -> Option<Vec<DiscoveredModel>> {
-    let out = capture(&["models"], timeout)?;
+fn fetch_for_home(home: Option<&Path>, timeout: Duration) -> Option<Vec<DiscoveredModel>> {
+    let out = capture_in(&["models"], timeout, home)?;
     let parsed = parse_tsv(&out);
     (!parsed.is_empty()).then_some(parsed)
+}
+
+fn fetch_in(home: Option<&Path>, timeout: Duration) -> Option<Vec<DiscoveredModel>> {
+    if let Some(models) = fetch_for_home(home, timeout) {
+        return Some(models);
+    }
+    if home.is_some() {
+        return fetch_for_home(None, timeout);
+    }
+    None
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn fetch(timeout: Duration) -> Option<Vec<DiscoveredModel>> {
+    fetch_in(crate::accounts::probe_home().as_deref(), timeout)
 }
 
 pub fn capture(args: &[&str], timeout: Duration) -> Option<String> {

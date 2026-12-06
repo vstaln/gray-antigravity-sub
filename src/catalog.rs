@@ -54,6 +54,17 @@ fn pinned() -> &'static [(&'static str, Option<u32>)] {
         // build — upstream-gated. Pinned so the id resolves and the
         // offline fallback lists it; the window is unverified → None.
         ("gemini-4-argon", None),
+        ("gemini-4-neon-low", None),
+        ("gemini-4-neon-medium", None),
+        ("gemini-4-neon-high", None),
+        ("gemini-4-neon-xhigh", None),
+        ("gemini-4-carbon-low", None),
+        ("gemini-4-carbon-medium", None),
+        ("gemini-4-carbon-high", None),
+        ("gemini-4-hydrogen-low", None),
+        ("gemini-4-hydrogen-medium", None),
+        ("gemini-4-hydrogen-high", None),
+        ("gemini-4-hydrogen-xhigh", None),
     ]
 }
 
@@ -92,6 +103,12 @@ impl Snapshot {
     pub(crate) fn current() -> Self {
         Self {
             live: discover::live(),
+        }
+    }
+
+    pub(crate) fn fresh() -> Self {
+        Self {
+            live: discover::live_fresh(),
         }
     }
 

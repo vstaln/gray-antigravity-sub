@@ -51,7 +51,7 @@ fn family_name_in(snap: &catalog::Snapshot, base: &str) -> String {
 /// tierless ids as plain rows. One snapshot covers the whole listing so
 /// a mid-build cache refresh cannot mix generations.
 pub fn catalog() -> ProviderModelCatalog {
-    catalog_in(&catalog::Snapshot::current())
+    catalog_in(&catalog::Snapshot::fresh())
 }
 
 pub(crate) fn catalog_in(snap: &catalog::Snapshot) -> ProviderModelCatalog {
