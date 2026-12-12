@@ -20,8 +20,16 @@ const TOOL_NOTE: &str = "Tools: use only the tools of the `gray` MCP server (nam
     tools (swarm, swarm_wait, post_message, read_board, ask_question, update_steps, schedule, \
     run_workflow, invoke_subagent, define_subagent, manage_subagents, send_message), but all \
     workspace, shell, file, and external actions — including inside swarm workers and subagents — \
-    must still use only mcp_gray_* tools. The tool descriptions above use the bare names (for \
-    example `bash`); they are the same tools.";
+    must still use only mcp_gray_* tools. Exception: Antigravity's built-in `read_file` is \
+    allowed for viewing image, PDF, video, and audio files (including any `[Resource offloaded \
+    to file://...]` media returned by a tool), because MCP image results over ~10 KB are \
+    offloaded to disk without inline pixels. The tool descriptions above use the bare names \
+    (for example `bash`); they are the same tools.";
+
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "mp4", "webm", "mov", "mp3", "wav", "ogg",
+    "flac", "m4a",
+];
 
 const ORCHESTRATION_TOOLS: &[&str] = &[
     "swarm",
@@ -305,6 +313,44 @@ fn is_swarm_orchestration_call(tool_call: &Value) -> bool {
     name_match || title_match
 }
 
+fn is_media_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    MEDIA_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+fn is_media_read_call(tool_call: &Value) -> bool {
+    let raw = tool_call.get("rawInput");
+    if raw.and_then(|r| r.get("CommandLine")).is_some() {
+        return false;
+    }
+    if tool_call.get("name").and_then(Value::as_str) != Some("read_file") {
+        return false;
+    }
+    let path = raw
+        .and_then(|r| r.get("Path").or_else(|| r.get("path")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            tool_call
+                .get("args")
+                .and_then(|a| a.get("Path").or_else(|| a.get("path")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            tool_call
+                .get("locations")
+                .and_then(Value::as_array)
+                .and_then(|l| l.first())
+                .and_then(|l| l.get("path"))
+                .and_then(Value::as_str)
+        });
+    path.is_some_and(is_media_path)
+}
+
 fn is_gray_call(tool_call: &Value) -> bool {
     let raw = tool_call.get("rawInput");
     if raw
@@ -451,21 +497,40 @@ impl Driver for AgyDriver {
         &self,
         client: &mut AcpClient,
         session_id: &str,
-        _session_new_result: &Value,
+        session_new_result: &Value,
         model: &str,
         effort: Option<&str>,
         _overrides: &[(String, String)],
     ) -> Result<(), String> {
         let (wire, _) = route(model, effort);
-        client
-            .set_model(session_id, &wire, Value::Null)
-            .map_err(|e| format!("antigravity model `{wire}`: {e}"))
+        client.set_model(session_id, &wire, Value::Null).map_err(|e| {
+            let offered: Vec<&str> = session_new_result
+                .pointer("/models/availableModels")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|m| m.get("modelId").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if offered.is_empty() || offered.contains(&wire.as_str()) {
+                format!("antigravity model `{wire}`: {e}")
+            } else {
+                format!(
+                    "`{wire}` is not supported by the Antigravity account serving now; it offers {}. \
+                     Switch to one of those, or check cooldowns on the other accounts with \
+                     `gray antigravity-sub account list`.",
+                    offered.join(", ")
+                )
+            }
+        })
     }
 
     fn permission_option(&self, params: &Value) -> PermissionDecision {
-        let allowed = params
-            .get("toolCall")
-            .is_some_and(|tc| is_gray_call(tc) || is_swarm_orchestration_call(tc));
+        let allowed = params.get("toolCall").is_some_and(|tc| {
+            is_gray_call(tc) || is_swarm_orchestration_call(tc) || is_media_read_call(tc)
+        });
         if !allowed {
             return PermissionDecision::Deny;
         }
