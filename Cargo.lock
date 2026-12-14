@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "gray-antigravity-sub"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "gray-acp",
