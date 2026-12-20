@@ -120,11 +120,14 @@ fn homes_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn token_of(home: &Path) -> Option<PathBuf> {
-    let file = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    file.is_file().then_some(file)
+    let cli = home.join(".gemini").join("antigravity-cli");
+    [
+        crate::agy::UNIFIED_TOKEN_FILE,
+        crate::agy::LEGACY_TOKEN_FILE,
+    ]
+    .into_iter()
+    .map(|name| cli.join(name))
+    .find(|p| p.is_file())
 }
 
 fn identity_of(home: &Path) -> Option<String> {

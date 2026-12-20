@@ -237,7 +237,7 @@ pub fn probe_login() -> LoginState {
         return LoginState::Unknown;
     }
     if let Some(token_src) = crate::agy::use_token(None)
-        && crate::agy::link(&token_src, &cli_dir.join("antigravity-oauth-token")).is_err()
+        && crate::agy::stage_token(&token_src, &cli_dir).is_err()
     {
         return LoginState::Unknown;
     }
@@ -264,8 +264,6 @@ pub fn probe_login() -> LoginState {
     hide_console(&mut cmd);
     let mut child = match cmd
         .args([
-            "--model",
-            "gemini-3.8-flash-low",
             "--disable-slash-commands",
             "--input-format",
             "stream-json",

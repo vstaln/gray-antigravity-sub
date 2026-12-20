@@ -97,12 +97,37 @@ pub struct AgyDriver {
     picks: Mutex<HashMap<PathBuf, Option<accounts::Pick>>>,
 }
 
+pub(crate) const UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
+pub(crate) const UNIFIED_SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
+pub(crate) const LEGACY_TOKEN_FILE: &str = "antigravity-oauth-token";
+
 pub fn credential_file() -> Option<PathBuf> {
-    let file = setup::home_dir()?
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    file.is_file().then_some(file)
+    accounts::token_of(&setup::home_dir()?)
+}
+
+/// Carry a login token file into a staged `.gemini/antigravity-cli`
+/// directory. `agy` 1.6.1+ stores file-backed logins in
+/// `antigravity-oauth-token-unified` and only reads that file when the
+/// sibling `antigravity-oauth-token-unified-session` marker is present;
+/// older releases use `antigravity-oauth-token`.
+pub(crate) fn stage_token(src: &Path, cli_dir: &Path) -> Result<(), String> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(LEGACY_TOKEN_FILE);
+    link(src, &cli_dir.join(name))?;
+    if name == UNIFIED_TOKEN_FILE {
+        let dst_session = cli_dir.join(UNIFIED_SESSION_FILE);
+        if let Some(src_session) = src.parent().map(|p| p.join(UNIFIED_SESSION_FILE))
+            && src_session.is_file()
+        {
+            link(&src_session, &dst_session)?;
+        } else {
+            std::fs::write(&dst_session, b"")
+                .map_err(|e| format!("staging {UNIFIED_SESSION_FILE}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn has_auth_store() -> bool {
@@ -462,7 +487,7 @@ impl Driver for AgyDriver {
             std::fs::create_dir_all(dir).map_err(|e| format!("staging dir: {e}"))?;
         }
         if let Some(src) = token {
-            link(&src, &cli.join("antigravity-oauth-token"))?;
+            stage_token(&src, &cli)?;
         }
         if let Some(bin) = setup::home_dir()
             .map(|h| h.join(".gemini/antigravity-cli/bin"))
@@ -802,6 +827,99 @@ mod tests {
                 "Windows agy requires USERPROFILE to point at the stage"
             );
         }
+    }
+
+    #[test]
+    fn staged_account_pins_unified_login() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::Builder::new()
+            .prefix("agy-stage-unified-")
+            .tempdir()
+            .unwrap();
+        let gray_home = root.path().join("gray");
+        let account_home = gray_home.join("antigravity-sub/homes/work");
+        let cli = account_home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        // Write both legacy and unified tokens to ensure unified takes precedence.
+        std::fs::write(
+            cli.join(LEGACY_TOKEN_FILE),
+            r#"{"token":{"access_token":"old"},"id_token_email":"old@example.com"}"#,
+        )
+        .unwrap();
+        let payload = r#"{"token":{"access_token":"new"},"id_token_email":"work@example.com","unified":true}"#;
+        std::fs::write(cli.join(UNIFIED_TOKEN_FILE), payload).unwrap();
+        std::fs::write(cli.join(UNIFIED_SESSION_FILE), b"").unwrap();
+
+        let store_dir = gray_home.join("antigravity-sub");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let accounts_json = json!({
+            "version": 1,
+            "strategy": "fill_first",
+            "selected": "work",
+            "accounts": [{
+                "label": "work",
+                "home": account_home,
+                "email": "work@example.com",
+                "org": null,
+                "added_at": 1,
+                "health": {"state": "ready"},
+                "request_count": 0,
+                "last_used_at": 0
+            }]
+        });
+        std::fs::write(
+            store_dir.join("accounts.json"),
+            serde_json::to_string(&accounts_json).unwrap(),
+        )
+        .unwrap();
+
+        let old_gray_home = std::env::var_os("GRAY_HOME");
+        unsafe { std::env::set_var("GRAY_HOME", &gray_home) };
+
+        let stage = tempfile::Builder::new()
+            .prefix("agy-stage-")
+            .tempdir()
+            .unwrap();
+        let driver = AgyDriver::default();
+        let prep = PreparedTurn {
+            system: String::new(),
+            input: Vec::new(),
+            tail: Vec::new(),
+            outputs: Vec::new(),
+            tail_prompt: Vec::new(),
+            tools: Vec::new(),
+            model: "gemini-3.8-flash-low".to_string(),
+            effort: None,
+            overrides: Vec::new(),
+        };
+        let stage_res = driver.stage(stage.path(), "http://127.0.0.1:1/mcp", &[], &prep);
+        let spec = driver.spawn_spec(stage.path());
+
+        match old_gray_home {
+            Some(v) => unsafe { std::env::set_var("GRAY_HOME", v) },
+            None => unsafe { std::env::remove_var("GRAY_HOME") },
+        }
+
+        stage_res.expect("stage unified account");
+
+        let staged_cli = stage.path().join(".gemini/antigravity-cli");
+        let staged_token = staged_cli.join(UNIFIED_TOKEN_FILE);
+        assert!(
+            staged_token.is_file(),
+            "unified token must be carried into stage"
+        );
+        assert_eq!(std::fs::read_to_string(&staged_token).unwrap(), payload);
+        assert!(
+            staged_cli.join(UNIFIED_SESSION_FILE).is_file(),
+            "unified session marker must be carried into stage"
+        );
+
+        let env: HashMap<_, _> = spec.env.into_iter().collect();
+        assert_eq!(
+            env.get(setup::FILE_TOKEN_STORAGE).map(String::as_str),
+            Some("1"),
+            "must pin agy to the staged unified token file"
+        );
     }
 
     #[test]
