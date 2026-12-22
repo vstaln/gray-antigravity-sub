@@ -24,12 +24,17 @@
 use std::path::PathBuf;
 
 /// `agy` is missing (or not on PATH): install hint, never a spawn panic.
+#[cfg(not(windows))]
 pub const INSTALL_HINT: &str = "`agy` not found on PATH. Install it with \
     `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run \
-    `agy` once to sign in with Google. \
-    Override the binary with AGY_SUB_COMMAND=/path/to/agy.";
+    `agy login`. Override the binary with AGY_SUB_COMMAND=/path/to/agy.";
+#[cfg(windows)]
+pub const INSTALL_HINT: &str = "`agy` not found on PATH. Install it in PowerShell with \
+    `irm https://antigravity.google/cli/install.ps1 | iex`, then run \
+    `agy login`. Override the binary with AGY_SUB_COMMAND=C:\\path\\to\\agy.exe.";
 /// `agy` is present but has no usable login here.
-pub const LOGIN_HINT: &str = "Antigravity CLI is installed but not logged in. Run `agy` once and complete the Google sign-in, then retry.";
+pub const LOGIN_HINT: &str =
+    "Antigravity is not signed in. Run `agy login` in your terminal, then retry.";
 
 fn env_override() -> Option<String> {
     std::env::var("AGY_SUB_COMMAND")
@@ -227,35 +232,13 @@ pub fn probe_login() -> LoginState {
         Some(b) => b,
         None => return LoginState::Unknown,
     };
-    let stage = match tempfile::Builder::new().prefix("agy-sub-probe-").tempdir() {
-        Ok(stage) => stage,
-        Err(_) => return LoginState::Unknown,
+    let Some(stage) = stage_login() else {
+        return LoginState::Unknown;
     };
     let home = stage.path().to_path_buf();
-    let cli_dir = home.join(".gemini").join("antigravity-cli");
-    if std::fs::create_dir_all(&cli_dir).is_err() {
-        return LoginState::Unknown;
+    if status_says_signed_out(&binary, &home) {
+        return LoginState::LoggedOut;
     }
-    if let Some(token_src) = crate::agy::use_token(None)
-        && crate::agy::stage_token(&token_src, &cli_dir).is_err()
-    {
-        return LoginState::Unknown;
-    }
-    if let Some(bin_src) = home_dir()
-        .map(|h| h.join(".gemini/antigravity-cli/bin"))
-        .filter(|p| p.is_dir())
-    {
-        let _ = crate::agy::link(&bin_src, &cli_dir.join("bin"));
-    }
-    if std::fs::write(
-        cli_dir.join("settings.json"),
-        r#"{"toolPermission":"request-review"}"#,
-    )
-    .is_err()
-    {
-        return LoginState::Unknown;
-    }
-    let _ = std::fs::write(cli_dir.join("last_check.timestamp"), b"");
     let timeout_secs: u64 = std::env::var("AGY_SUB_PROBE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -304,6 +287,85 @@ pub fn probe_login() -> LoginState {
         LOGGED_IN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     state
+}
+
+pub fn signed_out() -> bool {
+    static SIGNED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SIGNED_IN.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let (Some(binary), Some(stage)) = (resolve_command(), stage_login()) else {
+        return false;
+    };
+    let out = status_says_signed_out(&binary, stage.path());
+    SIGNED_IN.store(!out, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+fn stage_login() -> Option<tempfile::TempDir> {
+    let stage = match tempfile::Builder::new().prefix("agy-sub-probe-").tempdir() {
+        Ok(stage) => stage,
+        Err(_) => return None,
+    };
+    let home = stage.path().to_path_buf();
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    if std::fs::create_dir_all(&cli_dir).is_err() {
+        return None;
+    }
+    if let Some(token_src) = crate::agy::use_token(None)
+        && crate::agy::stage_token(&token_src, &cli_dir).is_err()
+    {
+        return None;
+    }
+    if let Some(bin_src) = home_dir()
+        .map(|h| h.join(".gemini/antigravity-cli/bin"))
+        .filter(|p| p.is_dir())
+    {
+        let _ = crate::agy::link(&bin_src, &cli_dir.join("bin"));
+    }
+    if std::fs::write(
+        cli_dir.join("settings.json"),
+        r#"{"toolPermission":"request-review"}"#,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let _ = std::fs::write(cli_dir.join("last_check.timestamp"), b"");
+    Some(stage)
+}
+
+fn status_says_signed_out(binary: &str, home: &std::path::Path) -> bool {
+    let mut cmd = std::process::Command::new(binary);
+    hide_console(&mut cmd);
+    let Ok(mut child) = cmd
+        .args(["login", "--status"])
+        .env_clear()
+        .envs(child_env())
+        .envs(staged_home_env(home))
+        .envs(account_env(home))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    match wait_timeout(&mut child, std::time::Duration::from_secs(10)) {
+        Some(Ok(status)) if !status.success() => {
+            let mut text = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut err, &mut text);
+            }
+            text.contains("not signed in")
+        }
+        Some(_) => false,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 fn wait_timeout(

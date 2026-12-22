@@ -206,9 +206,7 @@ async fn handle(relays: &Relays, request: &Request) -> Result<Value, ProviderRpc
             match setup::probe_login() {
                 setup::LoginState::LoggedIn => Ok(json!({"status": "authenticated"})),
                 setup::LoginState::LoggedOut | setup::LoginState::Unknown => {
-                    Err(ProviderRpcError::Unavailable(
-                        "Antigravity sign-in lives in your terminal: run `agy` once and complete the Google sign-in, then retry.".into(),
-                    ))
+                    Err(ProviderRpcError::Unavailable(setup::LOGIN_HINT.into()))
                 }
             }
         }
@@ -306,7 +304,7 @@ async fn chat_turn(relays: &Relays, params: Value) -> Result<Value, ProviderRpcE
             "subscription provider refuses conflicting {key}: unset it so native uses your Antigravity login"
         )));
     }
-    if !antigravity_sub::agy::has_auth_store() {
+    if !antigravity_sub::agy::has_auth_store() || setup::signed_out() {
         return Err(ProviderRpcError::Unavailable(setup::LOGIN_HINT.into()));
     }
     let model = if raw_model.is_empty() {
