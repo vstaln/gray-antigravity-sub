@@ -146,19 +146,40 @@ fn spawn_home(home: &Path) -> Option<&Path> {
     (!home.as_os_str().is_empty()).then_some(home)
 }
 
+fn is_ambient(a: &Account) -> bool {
+    a.home.as_os_str().is_empty()
+}
+
+fn has_ambient_login(pooled: bool) -> bool {
+    if crate::agy::credential_file().is_some() {
+        return true;
+    }
+    let may_use_keyring = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .is_some_and(|v| !v.is_empty())
+        || cfg!(target_os = "macos")
+        || cfg!(windows);
+    let max_age = std::time::Duration::from_secs(if pooled { 600 } else { 2 });
+    may_use_keyring && !setup::ambient_signed_out(max_age)
+}
+
+pub fn all_signed_out() -> bool {
+    let store = load();
+    let mut pooled = store.accounts.iter().filter(|a| !is_ambient(a));
+    pooled.all(|a| problem_of(a).is_some())
+        && setup::ambient_signed_out(std::time::Duration::from_secs(2))
+}
+
 fn ensure_default(store: &mut Store) {
+    let pooled = store.accounts.iter().any(|a| !is_ambient(a));
+    if !has_ambient_login(pooled) {
+        store.accounts.retain(|a| !is_ambient(a));
+        return;
+    }
     if store
         .accounts
         .iter()
-        .any(|a| a.home.as_os_str().is_empty() || a.label == "default")
+        .any(|a| is_ambient(a) || a.label == "default")
     {
-        return;
-    }
-    let has_ambient = crate::agy::credential_file().is_some()
-        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
-        || cfg!(target_os = "macos")
-        || cfg!(windows);
-    if !has_ambient {
         return;
     }
     let email = setup::home_dir().and_then(|h| identity_of(&h));
@@ -166,7 +187,7 @@ fn ensure_default(store: &mut Store) {
         && store
             .accounts
             .iter()
-            .any(|a| a.email.as_deref() == Some(e.as_str()))
+            .any(|a| a.email.as_deref() == Some(e.as_str()) && problem_of(a).is_none())
     {
         return;
     }
@@ -852,6 +873,13 @@ fn admit(label: &str, home: &Path) -> Result<Insert, String> {
         if store.accounts.iter().any(|a| a.label == label) {
             return Err(format!("account {label:?} already exists"));
         }
+        let dead = |a: &Account| email.is_some() && a.email == email && problem_of(a).is_some();
+        if let Some(sel) = &mut store.selected
+            && store.accounts.iter().any(|a| a.label == *sel && dead(a))
+        {
+            *sel = label.to_string();
+        }
+        store.accounts.retain(|a| !dead(a));
         if let Some(e) = &email
             && let Some(dup) = store
                 .accounts
@@ -908,7 +936,7 @@ fn cmd_add(args: &[String], interactive: bool, json: bool) -> Result<String, Str
     }
     eprintln!("signing {label:?} in under {} …", dest.display());
     let mut cmd = std::process::Command::new(&binary);
-    cmd.args(["-p", "/usage"])
+    cmd.args(setup::sign_in_args(&binary))
         .envs(setup::child_env())
         .envs(setup::staged_home_env(&dest))
         // Pin agy to write/read the token file in `dest` rather than reusing
@@ -933,8 +961,12 @@ fn cmd_add(args: &[String], interactive: bool, json: bool) -> Result<String, Str
                 }
                 _ => "unset DBUS_SESSION_BUS_ADDRESS\n".to_string(),
             };
+            let browser = match std::env::var("BROWSER") {
+                Ok(v) if !v.is_empty() => format!("export BROWSER={}\n", quote(&v)),
+                _ => "unset BROWSER\n".to_string(),
+            };
             let script = format!(
-                "#!/bin/sh\n{bus}HOME={} exec /usr/bin/xdg-open \"$@\" >/dev/null 2>&1 &\n",
+                "#!/bin/sh\n{bus}{browser}HOME={} exec /usr/bin/xdg-open \"$@\" >/dev/null 2>&1 &\n",
                 quote(&real_home)
             );
             if std::fs::write(&shim, script).is_ok() {

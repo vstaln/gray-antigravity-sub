@@ -232,13 +232,38 @@ pub fn probe_login() -> LoginState {
         Some(b) => b,
         None => return LoginState::Unknown,
     };
-    let Some(stage) = stage_login() else {
-        return LoginState::Unknown;
-    };
-    let home = stage.path().to_path_buf();
-    if status_says_signed_out(&binary, &home) {
+    if crate::accounts::all_signed_out() {
         return LoginState::LoggedOut;
     }
+    let stage = match tempfile::Builder::new().prefix("agy-sub-probe-").tempdir() {
+        Ok(stage) => stage,
+        Err(_) => return LoginState::Unknown,
+    };
+    let home = stage.path().to_path_buf();
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    if std::fs::create_dir_all(&cli_dir).is_err() {
+        return LoginState::Unknown;
+    }
+    if let Some(token_src) = crate::agy::use_token(None)
+        && crate::agy::stage_token(&token_src, &cli_dir).is_err()
+    {
+        return LoginState::Unknown;
+    }
+    if let Some(bin_src) = home_dir()
+        .map(|h| h.join(".gemini/antigravity-cli/bin"))
+        .filter(|p| p.is_dir())
+    {
+        let _ = crate::agy::link(&bin_src, &cli_dir.join("bin"));
+    }
+    if std::fs::write(
+        cli_dir.join("settings.json"),
+        r#"{"toolPermission":"request-review"}"#,
+    )
+    .is_err()
+    {
+        return LoginState::Unknown;
+    }
+    let _ = std::fs::write(cli_dir.join("last_check.timestamp"), b"");
     let timeout_secs: u64 = std::env::var("AGY_SUB_PROBE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -289,50 +314,58 @@ pub fn probe_login() -> LoginState {
     state
 }
 
-pub fn signed_out() -> bool {
-    static SIGNED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SIGNED_IN.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+const SIGNED_IN_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub fn ambient_signed_out(max_age: std::time::Duration) -> bool {
+    static LAST: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((out, at)) = *last
+        && at.elapsed() < if out { max_age } else { SIGNED_IN_RECHECK }
+    {
+        return out;
     }
-    let (Some(binary), Some(stage)) = (resolve_command(), stage_login()) else {
-        return false;
-    };
-    let out = status_says_signed_out(&binary, stage.path());
-    SIGNED_IN.store(!out, std::sync::atomic::Ordering::Relaxed);
+    let out = ambient_status_says_signed_out();
+    *last = Some((out, std::time::Instant::now()));
     out
 }
 
-fn stage_login() -> Option<tempfile::TempDir> {
-    let stage = match tempfile::Builder::new().prefix("agy-sub-probe-").tempdir() {
-        Ok(stage) => stage,
-        Err(_) => return None,
+fn ambient_status_says_signed_out() -> bool {
+    let Some(binary) = resolve_command() else {
+        return false;
     };
-    let home = stage.path().to_path_buf();
-    let cli_dir = home.join(".gemini").join("antigravity-cli");
-    if std::fs::create_dir_all(&cli_dir).is_err() {
-        return None;
+    let Ok(stage) = tempfile::Builder::new().prefix("agy-sub-status-").tempdir() else {
+        return false;
+    };
+    if let Some(token) = crate::agy::credential_file() {
+        let cli_dir = stage.path().join(".gemini").join("antigravity-cli");
+        if std::fs::create_dir_all(&cli_dir).is_err()
+            || crate::agy::stage_token(&token, &cli_dir).is_err()
+        {
+            return false;
+        }
     }
-    if let Some(token_src) = crate::agy::use_token(None)
-        && crate::agy::stage_token(&token_src, &cli_dir).is_err()
-    {
-        return None;
+    status_says_signed_out(&binary, stage.path())
+}
+
+pub fn sign_in_args(binary: &str) -> &'static [&'static str] {
+    let mut cmd = std::process::Command::new(binary);
+    let has_login = hide_console(&mut cmd)
+        .args(["login", "--help"])
+        .env_clear()
+        .envs(child_env())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            let mut text = out.stdout;
+            text.extend(out.stderr);
+            String::from_utf8_lossy(&text).contains("--no-browser")
+        });
+    let remote = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty());
+    match (has_login, remote) {
+        (true, false) => &["login"],
+        (true, true) => &["login", "--no-browser"],
+        (false, _) => &["-p", "/usage"],
     }
-    if let Some(bin_src) = home_dir()
-        .map(|h| h.join(".gemini/antigravity-cli/bin"))
-        .filter(|p| p.is_dir())
-    {
-        let _ = crate::agy::link(&bin_src, &cli_dir.join("bin"));
-    }
-    if std::fs::write(
-        cli_dir.join("settings.json"),
-        r#"{"toolPermission":"request-review"}"#,
-    )
-    .is_err()
-    {
-        return None;
-    }
-    let _ = std::fs::write(cli_dir.join("last_check.timestamp"), b"");
-    Some(stage)
 }
 
 fn status_says_signed_out(binary: &str, home: &std::path::Path) -> bool {
