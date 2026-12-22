@@ -24,12 +24,17 @@
 use std::path::PathBuf;
 
 /// `agy` is missing (or not on PATH): install hint, never a spawn panic.
+#[cfg(not(windows))]
 pub const INSTALL_HINT: &str = "`agy` not found on PATH. Install it with \
     `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run \
-    `agy` once to sign in with Google. \
-    Override the binary with AGY_SUB_COMMAND=/path/to/agy.";
+    `agy login`. Override the binary with AGY_SUB_COMMAND=/path/to/agy.";
+#[cfg(windows)]
+pub const INSTALL_HINT: &str = "`agy` not found on PATH. Install it in PowerShell with \
+    `irm https://antigravity.google/cli/install.ps1 | iex`, then run \
+    `agy login`. Override the binary with AGY_SUB_COMMAND=C:\\path\\to\\agy.exe.";
 /// `agy` is present but has no usable login here.
-pub const LOGIN_HINT: &str = "Antigravity CLI is installed but not logged in. Run `agy` once and complete the Google sign-in, then retry.";
+pub const LOGIN_HINT: &str =
+    "Antigravity is not signed in. Run `agy login` in your terminal, then retry.";
 
 fn env_override() -> Option<String> {
     std::env::var("AGY_SUB_COMMAND")
@@ -227,6 +232,9 @@ pub fn probe_login() -> LoginState {
         Some(b) => b,
         None => return LoginState::Unknown,
     };
+    if crate::accounts::all_signed_out() {
+        return LoginState::LoggedOut;
+    }
     let stage = match tempfile::Builder::new().prefix("agy-sub-probe-").tempdir() {
         Ok(stage) => stage,
         Err(_) => return LoginState::Unknown,
@@ -304,6 +312,93 @@ pub fn probe_login() -> LoginState {
         LOGGED_IN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     state
+}
+
+const SIGNED_IN_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub fn ambient_signed_out(max_age: std::time::Duration) -> bool {
+    static LAST: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((out, at)) = *last
+        && at.elapsed() < if out { max_age } else { SIGNED_IN_RECHECK }
+    {
+        return out;
+    }
+    let out = ambient_status_says_signed_out();
+    *last = Some((out, std::time::Instant::now()));
+    out
+}
+
+fn ambient_status_says_signed_out() -> bool {
+    let Some(binary) = resolve_command() else {
+        return false;
+    };
+    let Ok(stage) = tempfile::Builder::new().prefix("agy-sub-status-").tempdir() else {
+        return false;
+    };
+    if let Some(token) = crate::agy::credential_file() {
+        let cli_dir = stage.path().join(".gemini").join("antigravity-cli");
+        if std::fs::create_dir_all(&cli_dir).is_err()
+            || crate::agy::stage_token(&token, &cli_dir).is_err()
+        {
+            return false;
+        }
+    }
+    status_says_signed_out(&binary, stage.path())
+}
+
+pub fn sign_in_args(binary: &str) -> &'static [&'static str] {
+    let mut cmd = std::process::Command::new(binary);
+    let has_login = hide_console(&mut cmd)
+        .args(["login", "--help"])
+        .env_clear()
+        .envs(child_env())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            let mut text = out.stdout;
+            text.extend(out.stderr);
+            String::from_utf8_lossy(&text).contains("--no-browser")
+        });
+    let remote = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty());
+    match (has_login, remote) {
+        (true, false) => &["login"],
+        (true, true) => &["login", "--no-browser"],
+        (false, _) => &["-p", "/usage"],
+    }
+}
+
+fn status_says_signed_out(binary: &str, home: &std::path::Path) -> bool {
+    let mut cmd = std::process::Command::new(binary);
+    hide_console(&mut cmd);
+    let Ok(mut child) = cmd
+        .args(["login", "--status"])
+        .env_clear()
+        .envs(child_env())
+        .envs(staged_home_env(home))
+        .envs(account_env(home))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    match wait_timeout(&mut child, std::time::Duration::from_secs(10)) {
+        Some(Ok(status)) if !status.success() => {
+            let mut text = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut err, &mut text);
+            }
+            text.contains("not signed in")
+        }
+        Some(_) => false,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 fn wait_timeout(

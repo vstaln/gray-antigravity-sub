@@ -36,7 +36,7 @@
 | Requirement | Details |
 |---|---|
 | **Antigravity CLI** | Official `agy` binary installed and on `$PATH`. |
-| **Authentication** | Signed in via `agy` once (Google sign-in) on your Antigravity subscription. |
+| **Authentication** | Signed in via `agy login` (Google sign-in) on your Antigravity subscription. |
 | **Gray Harness** | [Gray](https://github.com/vstaln/gray) agent framework (Protocol v1.1 or v1.2 sidecar support). |
 
 The plugin validates dependencies at every seam:
@@ -74,8 +74,7 @@ Run the install from an interactive terminal and approve the `provider.credentia
 Sign in with Antigravity if you haven't already:
 
 ```sh
-agy
-# complete the Google sign-in once, then exit
+agy login
 ```
 
 ---

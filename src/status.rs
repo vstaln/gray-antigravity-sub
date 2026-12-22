@@ -34,9 +34,7 @@ pub fn text() -> String {
         setup::LoginState::LoggedIn => {
             out.push_str("\n  login: agy oauth (staged token) · logged in")
         }
-        setup::LoginState::LoggedOut => {
-            out.push_str("\n  login: logged out — run `agy` once to sign in")
-        }
+        setup::LoginState::LoggedOut => out.push_str("\n  login: logged out — run `agy login`"),
         setup::LoginState::Unknown => out.push_str("\n  login: unknown (probe inconclusive)"),
     }
     if let Some(email) = google_account() {
